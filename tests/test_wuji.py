@@ -160,6 +160,9 @@ def fake_sdk(monkeypatch):
     sdk = NS(SdkManager=SdkManager, DeviceType=NS(WujiGlove="glove"), WujiException=_NotOffered)
     monkeypatch.setitem(sys.modules, "wuji_sdk", sdk)
     monkeypatch.setattr(wuji_recorder, "calibrate", lambda glove, side: {"urdf": f"{side}.urdf"})
+    monkeypatch.setattr(wuji_recorder, "calibrate_tactile",
+                        lambda glove, side, seconds_per_pose: {
+                            "ok": True, "seconds_per_pose": seconds_per_pose})  # fmt: skip
     return NS(found=found, offers=offers, connected=connected, users=users, current=current)
 
 
@@ -169,7 +172,9 @@ def test_glove_sn_selects_among_the_gloves_found(fake_sdk):
     rec = WujiGloveRecorder(sn="A")
     assert rec.open() == {"A": {"hand_side": "left", "firmware": "1.0",
                                 "streams": ["tactile", "tactile_zones"],  # those offered
-                                "calibration": {"urdf": "left.urdf"}}}  # fmt: skip
+                                "calibration": {"urdf": "left.urdf"},
+                                "tactile_calibration": {"ok": True,
+                                                        "seconds_per_pose": 30.0}}}  # fmt: skip
     assert [g.serial_number for g in fake_sdk.connected.values()] == ["A"]
     rec.close()
     assert not fake_sdk.connected
@@ -503,3 +508,235 @@ def test_glove_panel_selectors():
     assert means[ZONES.index("palm")] == 0.0 and means[ZONES.index("index")] == 1.0
     labels, row = flatten_fields({"angles": np.full(25, np.pi / 2), "confidence": [1.0] * 5})
     assert joint_angles_deg(labels)(row[None, :]).tolist() == [[pytest.approx(90.0)] * 25]
+
+
+def test_a_calibration_window_hands_back_the_sdk_result_or_its_error():
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtWidgets
+
+    from deftemg_acquisition.acquisition.wuji.calibration import SdkCalibrationWindow, run_window
+
+    class Window(SdkCalibrationWindow):
+        def __init__(self, outcome):
+            super().__init__()
+            self.state = QtWidgets.QLabel()
+            self.outcome = outcome
+
+        async def sdk_call(self):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    pg.mkQApp()
+    assert run_window(Window({"done": 1})) == {"done": 1}
+    error = run_window(Window(ValueError("no pose")))
+    assert isinstance(error, ValueError) and str(error) == "no pose"
+
+
+def test_tactile_calibration_progress_text():
+    from deftemg_acquisition.acquisition.wuji.tactile_calibration import tactile_progress
+
+    collecting = {"step_index": 1, "step_total": 5, "step_name": "claw_curl",
+                  "collect_elapsed": 15.0, "collect_target": 30.0}  # fmt: skip
+    assert tactile_progress(collecting) == (
+        "2/5 · Claw curl",
+        "Collecting: keep moving, touch nothing",
+        0.5,
+    )
+    step, state, p = tactile_progress({"operation": "train", "epoch": 12, "epoch_total": 60})
+    assert (step, state, p) == ("", "Fitting the baseline: epoch 12/60", pytest.approx(0.2))
+    assert tactile_progress({"operation": "install"}) == ("", "Install…", 0.0)
+    assert tactile_progress({"collect_target": "?"})[2] == 0.0  # odd values: no progress
+
+
+class _TactileGlove:
+    serial_number = "A"
+
+    def __init__(self, outcome=None, wait_s=0.0):
+        self.outcome, self.wait_s, self.answers, self.kwargs = outcome, wait_s, [], {}
+
+    async def calibrate_tactile(self, **kwargs):
+        import asyncio
+
+        self.kwargs = kwargs
+        kwargs["on_feedback"]({"step_index": 0, "step_total": 1, "step_name": "abduction",
+                               "collect_elapsed": 1.0, "collect_target": 2.0})  # fmt: skip
+        self.answers.append(kwargs["on_pose_prompt"]({"kind": "pose_review",
+                                                      "warnings": ["too still"]}))  # fmt: skip
+        await asyncio.sleep(self.wait_s)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def test_tactile_calibration_returns_the_sdk_summary():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.acquisition.wuji.tactile_calibration import calibrate_tactile
+
+    pg.mkQApp()
+    glove = _TactileGlove({"alive_taxels": 540, "dead_pct": 1.6, "installed": True})
+    result = calibrate_tactile(glove, "left", seconds_per_pose=10.0)
+    assert result == {"alive_taxels": 540, "dead_pct": 1.6, "installed": True, "ok": True,
+                      "seconds_per_pose": 10.0}  # fmt: skip
+    assert glove.kwargs["seconds_per_pose"] == 10.0
+    assert glove.answers == ["proceed"]  # hands-off: every motion is kept
+
+
+def test_a_failed_tactile_calibration_is_reported_not_raised():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.acquisition.wuji.tactile_calibration import calibrate_tactile
+
+    pg.mkQApp()
+    result = calibrate_tactile(_TactileGlove(RuntimeError("dataset invalid")), "left")
+    assert result == {"ok": False, "skipped": False, "error": "RuntimeError: dataset invalid"}
+
+
+def test_esc_skips_the_tactile_calibration():
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtCore, QtWidgets
+
+    from deftemg_acquisition.acquisition.wuji.tactile_calibration import (
+        TactileCalibrationWindow,
+        calibrate_tactile,
+    )
+
+    def close_it():
+        for w in QtWidgets.QApplication.topLevelWidgets():
+            if isinstance(w, TactileCalibrationWindow) and w.isVisible():
+                w.close()
+
+    pg.mkQApp()
+    QtCore.QTimer.singleShot(100, close_it)
+    result = calibrate_tactile(_TactileGlove({}, wait_s=30), "left")
+    assert result == {"ok": False, "skipped": True, "error": "skipped"}
+
+
+def test_ctrl_c_quits_the_tactile_calibration():
+    import signal
+    import threading
+
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtCore
+
+    from deftemg_acquisition.acquisition.wuji.tactile_calibration import calibrate_tactile
+
+    pg.mkQApp()
+    QtCore.QTimer.singleShot(50, lambda: signal.raise_signal(signal.SIGINT))
+    with pytest.raises(KeyboardInterrupt):
+        calibrate_tactile(_TactileGlove({}, wait_s=30), "left")
+    for thread in threading.enumerate():
+        if thread.name == "wuji-calibrate-tactile":
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+
+def test_each_glove_calibrates_hand_then_taxels_then_streams(fake_sdk, monkeypatch):
+    fake_sdk.found.update({"A": "left", "B": "right"})
+    steps = []
+
+    def hand(glove, side):
+        steps.append(("hand", glove.serial_number, bool(glove.callbacks)))
+        return {}
+
+    def taxels(glove, side, seconds_per_pose):
+        steps.append(("taxels", glove.serial_number, seconds_per_pose, bool(glove.callbacks)))
+        return {"ok": True}
+
+    monkeypatch.setattr(wuji_recorder, "calibrate", hand)
+    monkeypatch.setattr(wuji_recorder, "calibrate_tactile", taxels)
+    rec = WujiGloveRecorder(tactile_seconds=12.0)
+    info = rec.open()
+    assert steps == [("hand", "A", False), ("taxels", "A", 12.0, False),
+                     ("hand", "B", False), ("taxels", "B", 12.0, False)]  # fmt: skip
+    assert all(g.callbacks for g in fake_sdk.connected.values())  # then subscribed
+    assert info["B"]["tactile_calibration"] == {"ok": True}
+    rec.close()
+
+
+def test_a_failed_tactile_calibration_still_records(fake_sdk, monkeypatch):
+    fake_sdk.found.update({"A": "left"})
+    failed = {"ok": False, "skipped": False, "error": "RuntimeError: dataset invalid"}
+    monkeypatch.setattr(wuji_recorder, "calibrate_tactile", lambda *a, **k: failed)
+    rec = WujiGloveRecorder()
+    info = rec.open()
+    assert info["A"]["tactile_calibration"] == failed
+    assert "tactile_residual" in info["A"]["streams"]
+    rec.close()
+
+
+def test_the_residual_and_contact_grids_are_recorded(fake_sdk):
+    fake_sdk.found.update({"A": "left"})
+    rec = WujiGloveRecorder()
+    rec.open()
+    glove = next(iter(fake_sdk.connected.values()))
+    rec.start_acquisition(0, host_ns())
+    glove.callbacks["tactile_residual"](_frame(1, [0.5] * 744))
+    glove.callbacks["tactile_binary"](_frame(1, [0.0] * 743 + [1.0]))
+    arrays, _ = rec.stop_acquisition(host_ns())
+    assert arrays["A_tactile_residual_data"].shape == (1, 744)
+    assert arrays["A_tactile_binary_data"][0, -1] == 1.0
+    rec.close()
+
+
+def test_tactile_seconds_option_reaches_the_recorder():
+    import argparse
+
+    from deftemg_acquisition.acquisition import wuji
+
+    ap = argparse.ArgumentParser()
+    wuji.add_arguments(ap)
+    assert ap.parse_args([]).wuji_tactile_seconds == 30.0
+    args = ap.parse_args(["--wuji", "--wuji-tactile-seconds", "10"])
+    assert wuji.sources_from_args(args)[0].tactile_seconds == 10.0
+
+
+def test_contact_grid_colours_and_cells():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.viz.glove import GRID, NO_READING, contact_cells, residual_colors
+
+    cmap = pg.colormap.get("CET-D1")
+
+    def color(x):
+        return np.asarray(cmap.map(np.array([x]), "float"), float)[0].tolist()
+
+    residual = np.zeros(744, np.float32)
+    residual[0], residual[1] = 2.0, -2.0
+    binary = np.zeros(744, np.float32)
+    binary[0], binary[743] = 1.0, -1.0
+    colors = residual_colors(residual, binary, 2.0, cmap)
+    assert colors.shape == (*GRID, 4)
+    assert colors[0, 0].tolist() == pytest.approx(color(1.0))
+    assert colors[0, 1].tolist() == pytest.approx(color(0.0))
+    assert colors[0, 2].tolist() == pytest.approx(color(0.5))  # zero: the neutral middle
+    assert colors[23, 30].tolist() == pytest.approx(list(NO_READING))  # masked by the binary
+    residual[5] = -1.0  # a valid residual once a binary frame says the taxel is fine
+    assert colors[0, 5].tolist() != pytest.approx(list(NO_READING))
+    assert residual_colors(residual, binary, 2.0, cmap)[0, 5].tolist() == pytest.approx(
+        color(0.25))  # fmt: skip
+    assert residual_colors(residual, None, 2.0, cmap)[0, 5].tolist() == pytest.approx(
+        list(NO_READING))  # fmt: skip
+    assert contact_cells(binary).tolist() == [[0, 0]]
+
+
+def test_the_contact_panel_shows_the_latest_frame():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.viz.glove import ContactGrid
+    from deftemg_acquisition.viz.viewer import Ring
+
+    pg.mkQApp()
+    panel = ContactGrid()
+    residual = np.zeros(744, np.float32)
+    residual[10] = 3.0
+    binary = np.zeros(744, np.float32)
+    binary[[10, 11]] = 1.0
+    for inlet, row in ((panel.residual, residual), (panel.binary, binary)):
+        inlet.ring = Ring(2, 744)
+        inlet.ring.extend(np.array([0.0]), row[None, :])
+    panel.draw(0.0, 10.0)
+    assert panel.vmax == 3.0  # the largest |residual| so far, at least 1
+    assert panel.image.image.shape == (24, 31, 4)
+    assert "2 in contact" in panel.label.text()

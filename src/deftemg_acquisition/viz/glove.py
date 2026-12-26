@@ -9,6 +9,10 @@ RMS:
   coloured by its latest pressure (grey: no reading), fingertips labelled. Drag to rotate,
   scroll to zoom, middle- or ctrl-drag to pan; **colour max** sets the pressure shown as full
   colour, **Reset view** re-centres. Needs PyOpenGL; left out without it.
+- **Glove contact** (``tactile_residual``, ``tactile_binary``): the glove's 24 x 31 taxel grid,
+  each taxel's reading minus the no-contact baseline of the session's tactile calibration
+  (zero the neutral colour, the scale the largest seen so far), taxels in contact outlined,
+  masked ones grey.
 - **Joint angles** (``hand_joint_angles``): one joint of each finger (the menu: joint 1 is the
   first of the finger's angles in the glove's order), in degrees, over the EMG time window.
 - **Tactile (zone mean)** (``tactile_zones``): mean pressure per zone (taxels with a reading),
@@ -334,6 +338,83 @@ class TactileHand(ViewerPanel):
         self._status(f"live · {int(valid.sum())} taxels · peak {p[valid].max(initial=0):.3f}")
 
 
+GRID = (24, 31)  # tactile_residual / tactile_binary: rows x columns, row-major
+
+
+def residual_colors(
+    residual: np.ndarray, binary: np.ndarray | None, vmax: float, cmap: pg.ColorMap
+) -> np.ndarray:
+    """RGBA (float, ``GRID`` x 4) of a ``tactile_residual`` frame: ``cmap`` over -``vmax`` ..
+    ``vmax``, zero in the middle; grey where masked. ``tactile_binary`` marks masked taxels
+    (-1); a residual of -1 is a valid value, so it marks one only without a binary frame."""
+    r = residual.reshape(GRID)
+    masked = binary.reshape(GRID) < 0 if binary is not None else r == -1.0
+    colors = cmap.map(np.clip((r.ravel() / vmax + 1) / 2, 0, 1), "float")
+    colors = np.asarray(colors, np.float32).reshape(*GRID, 4)
+    colors[masked] = NO_READING
+    return colors
+
+
+def contact_cells(binary: np.ndarray) -> np.ndarray:
+    """(row, column) of each taxel in contact in a ``tactile_binary`` frame."""
+    return np.argwhere(binary.reshape(GRID) >= 0.5)
+
+
+class ContactGrid(ViewerPanel):
+    """The glove's taxel grid: the latest residual over the tactile calibration's baseline,
+    taxels in contact outlined."""
+
+    def __init__(self, height: int = 260):
+        self.height = height
+        self.residual = GloveInlet("tactile_residual", _latest_fields("data"), 2)
+        self.binary = GloveInlet("tactile_binary", _latest_fields("data"), 2)
+        self.cmap = pg.colormap.get("CET-D1")  # diverging: zero is the neutral colour
+        self.vmax = 1.0
+        self.widget, lay, head = _header("Glove contact")
+        self.label = QtWidgets.QLabel("<b>Glove contact</b>")
+        head.addWidget(self.label)
+        head.addStretch()
+        self.plot = pg.PlotWidget()
+        self.plot.setAspectLocked(True)
+        self.plot.invertY(True)  # row 0 at the top
+        self.plot.hideAxis("left")
+        self.plot.hideAxis("bottom")
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.setMinimumHeight(160)  # the side column's splitter would squeeze it away
+        self.image = pg.ImageItem(axisOrder="row-major")
+        self.plot.addItem(self.image)
+        self.outline = pg.ScatterPlotItem(symbol="s", size=0.9, pxMode=False, brush=None,
+                                          pen=pg.mkPen("w", width=1.5))  # fmt: skip
+        self.plot.addItem(self.outline)
+        lay.addWidget(self.plot)
+
+    def poll(self) -> None:
+        if self.residual.poll():
+            self.widget.setVisible(True)
+        self.binary.poll()
+
+    @staticmethod
+    def _latest(inlet: GloveInlet) -> np.ndarray | None:
+        if inlet.ring is None or inlet.ring.n == 0:
+            return None
+        row = inlet.ring.latest(1)[1][0]
+        return row if row.size == GRID[0] * GRID[1] else None
+
+    def draw(self, now: float, window_s: float) -> None:
+        residual = self._latest(self.residual)
+        if residual is None:
+            return
+        binary = self._latest(self.binary)
+        valid = binary >= 0 if binary is not None else residual != -1.0
+        self.vmax = max(self.vmax, float(np.abs(residual[valid]).max(initial=0)))
+        rgba = residual_colors(residual, binary, self.vmax, self.cmap)
+        self.image.setImage((rgba * 255).astype(np.uint8), levels=(0, 255))
+        cells = contact_cells(binary) if binary is not None else np.zeros((0, 2), int)
+        self.outline.setData(pos=cells[:, ::-1] + 0.5)
+        self.label.setText(f"<b>Glove contact</b> &nbsp; <i>live · {len(cells)} in contact · "
+                           f"scale ±{self.vmax:.2f}</i>")  # fmt: skip
+
+
 def glove_panels(hand: bool = True) -> list[ViewerPanel]:
     """The glove panels for the viewer's side column (needs a QApplication). ``hand``: the
     3D tactile hand too (left out, with a warning, without PyOpenGL)."""
@@ -343,6 +424,7 @@ def glove_panels(hand: bool = True) -> list[ViewerPanel]:
             panels.append(TactileHand())
         except ImportError as e:
             log.warning("glove: no 3D tactile hand (%s); install PyOpenGL for it", e)
+    panels.append(ContactGrid())
     panels.append(JointAngles())
     panels.append(
         GloveTraces("Glove tactile (zone mean)", "tactile_zones", ZONES, "pressure", zone_means)

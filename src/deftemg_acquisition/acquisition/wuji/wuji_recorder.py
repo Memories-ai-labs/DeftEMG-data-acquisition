@@ -36,6 +36,7 @@ from deftemg_acquisition.acquisition.peripherals.peripherals import Peripheral
 from deftemg_acquisition.clock import host_ns
 
 from .calibration import calibrate, use_user
+from .tactile_calibration import calibrate_tactile
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +119,8 @@ STREAMS: dict[str, Callable[[Any], dict[str, Any]]] = {
 
 TOPICS = (
     "tactile",
+    "tactile_residual",
+    "tactile_binary",
     "hand_joint_angles",
     "emf_poses",
     "tactile_zones",
@@ -288,16 +291,19 @@ class WujiGloveRecorder(Peripheral):
 
     Args:
         sn: single or multiple gloves.
+        tactile_seconds: seconds per motion of the tactile calibration.
     """
 
     name = "wuji_glove"
 
-    def __init__(self, sn: str | Iterable[str] | None = None):
+    def __init__(self, sn: str | Iterable[str] | None = None, tactile_seconds: float = 30.0):
         self.sn = (sn,) if isinstance(sn, str) else tuple(sn) if sn is not None else None
+        self.tactile_seconds = tactile_seconds
         self.gloves: list[Any] = []
         self.buffers: dict[tuple[str, str], StreamBuffer] = {}  # by (sn, topic)
         self.subscriptions: list[Any] = []
         self.calibration: dict[str, Any] = {}
+        self.tactile_calibration: dict[str, Any] = {}
         self.hand_models: dict[str, tuple[str, str]] = {}
         self.manager = None  # set when this recorder made the SDK connection
         self.lsl_publisher = LiveGlove(source_id=f"{self.name}_{self.sn}")
@@ -390,6 +396,9 @@ class WujiGloveRecorder(Peripheral):
                 if urdf:
                     name = f"{self.name}_{sn}_{side}_hand.urdf"
                     self.hand_models[sn] = (name, Path(urdf).read_text())
+                self.tactile_calibration[sn] = calibrate_tactile(
+                    glove, side, seconds_per_pose=self.tactile_seconds
+                )
             self.subscribe()
             info = {}
             for glove in self.gloves:
@@ -399,6 +408,7 @@ class WujiGloveRecorder(Peripheral):
                     "firmware": glove.version().get(),
                     "streams": [t for s, t in self.buffers if s == sn],
                     "calibration": self.calibration[sn],
+                    "tactile_calibration": self.tactile_calibration[sn],
                 }
                 if sn in self.hand_models:
                     info[sn]["hand_model_file"] = self.hand_models[sn][0]

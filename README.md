@@ -696,6 +696,14 @@ sample was taken.
     Before importing `wuji-sdk`, the recorder sets `WUJI_TELEMETRY_DISABLE`,
     `WUJI_TELEMETRY_NO_UPLOAD` and `WUJI_DEVICE_TELEMETRY_DISABLE`, so the SDK does not
     collect or upload usage or device telemetry (including a fitted calibration).
+    Every session calibrates each glove twice: its hand model, then its taxels
+    (`tactile_calibration`): the wearer moves the hand through the SDK's motions touching
+    nothing (`--wuji-tactile-seconds`, default 30 per motion), and the SDK fits and installs
+    a no-contact baseline per taxel that follows the hand pose. The trials then also hold
+    `tactile_residual` (reading minus that baseline) and `tactile_binary` (contact), 24 x 31
+    grids, shown live in the viewer's "Glove contact" panel. A failed or skipped (Esc)
+    tactile calibration is noted in `session.json` (`tactile_calibration`) and the session
+    goes on with the glove's previous baseline.
 - `src/deftemg_acquisition/viz/`: live viewer, replay, the plot panels they share, and window
   placement.
 - `src/deftemg_acquisition/tasks/`: prompt sequences, prompter drawing, task window, effort
