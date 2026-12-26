@@ -69,6 +69,10 @@ pyqt = ">=5.15.11,<6"
 liblsl = "*"
 pyopengl = ">=3.1.10,<4"  # the GPU-drawn EMG traces check the renderer (viz.gpu_traces)
 
+# Under Wayland PyOpenGL defaults to EGL, but Qt 5 draws through XWayland's GLX
+[tool.pixi.target.linux-64.activation.env]
+PYOPENGL_PLATFORM = "glx"
+
 [tool.pixi.feature.dev.dependencies]
 pytest = ">=9.1.1,<10"
 ruff = ">=0.17.0,<0.18"
