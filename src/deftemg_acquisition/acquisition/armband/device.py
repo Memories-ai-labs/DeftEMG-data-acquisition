@@ -34,21 +34,36 @@ class SerialLike(Protocol):
     def in_waiting(self) -> int: ...
 
 
-def find_port() -> str:
-    """Return the single USB serial port that looks like the armband, or raise."""
-    # macOS: /dev/cu.usbmodem*; Linux: /dev/ttyACM* (USB CDC) or /dev/ttyUSB*.
-    ports = [p.device for p in list_ports.comports() if _looks_usb(p.device)]
+# The armband's USB vendor and product IDs (QinHeng "USB Single Serial"), the same on every
+# computer and OS, unlike the port name: other USB serial devices (a laptop's fingerprint
+# reader, say) are /dev/ttyACM* too, and the numbering depends on plug-in order.
+_ARMBAND_USB_VID = 0x1A86
+_ARMBAND_USB_PID = 0x55D3
+
+
+def _pick_port(infos) -> str:
+    """The armband's port among ``list_ports.comports()``-style entries, or raise."""
+    ports = [
+        p.device
+        for p in infos
+        if getattr(p, "vid", None) == _ARMBAND_USB_VID
+        and getattr(p, "pid", None) == _ARMBAND_USB_PID
+    ]
     # macOS exposes each device as both /dev/tty.* and /dev/cu.*; cu.* is the one to open.
-    cu = [p for p in ports if "/cu." in p]
-    ports = cu or ports
-    if len(ports) != 1:
-        raise DeviceError(f"could not pick a serial port automatically, found {ports}; pass one")
+    ports = [p for p in ports if "/cu." in p] or ports
+    if not ports:
+        raise DeviceError(
+            f"armband not found (USB {_ARMBAND_USB_VID:04x}:{_ARMBAND_USB_PID:04x}): is it on and "
+            "plugged into its communication port? Or pass --port"
+        )
+    if len(ports) > 1:
+        raise DeviceError(f"several armbands found, {ports}; pass one with --port")
     return ports[0]
 
 
-def _looks_usb(device: str) -> bool:
-    name = device.lower()
-    return "usb" in name or name.startswith("/dev/ttyacm")
+def find_port() -> str:
+    """Return the armband's serial port, found by its USB IDs, or raise."""
+    return _pick_port(list_ports.comports())
 
 
 class Armband:

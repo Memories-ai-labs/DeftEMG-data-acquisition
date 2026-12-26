@@ -46,7 +46,8 @@ pixi run test
    needs to be in the `dialout` group to open it. If ModemManager is installed, it may probe
    the port for a few seconds after you plug in; wait before starting a session.
 
-`--port` can be left out when only one USB serial device is connected.
+`--port` can be left out: the armband is found by its USB IDs (`1a86:55d3`), whatever other
+serial devices are connected. Pass it with two armbands connected.
 
 ### The armband on another computer
 

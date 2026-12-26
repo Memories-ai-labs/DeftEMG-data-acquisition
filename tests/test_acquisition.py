@@ -7,7 +7,12 @@ import pytest
 
 from deftemg_acquisition.acquisition import AcquisitionSession, Armband, SessionConfig, decode
 from deftemg_acquisition.acquisition.armband import protocol as P
-from deftemg_acquisition.acquisition.armband.device import _looks_usb
+from deftemg_acquisition.acquisition.armband.device import (
+    _ARMBAND_USB_PID,
+    _ARMBAND_USB_VID,
+    DeviceError,
+    _pick_port,
+)
 from deftemg_acquisition.acquisition.armband.sim import SimulatedArmband
 
 
@@ -245,13 +250,6 @@ def test_donning_ids_follow_the_answers(tmp_path):
     assert any("S01" in m for m in said)  # a near-duplicate ID is pointed out
 
 
-def test_port_names_that_look_like_usb():
-    for name in ("/dev/cu.usbmodem1101", "/dev/tty.usbmodem1101", "/dev/ttyACM0", "/dev/ttyUSB0"):
-        assert _looks_usb(name), name
-    for name in ("/dev/cu.Bluetooth-Incoming-Port", "/dev/ttyS0", "COM3"):
-        assert not _looks_usb(name), name
-
-
 def test_packet_cut_short_is_dropped_not_decoded_as_garbage():
     counts = list(range(-9, 9))
     a, b, c = emg_packet(1, counts), emg_packet(2, counts), emg_packet(3, counts)
@@ -361,3 +359,45 @@ def test_trial_recorder_saves_markers_with_host_time(tmp_path):
     np.testing.assert_array_equal(z["marker_no"], [3])
     np.testing.assert_array_equal(z["marker_host_time_ns"], [200])  # complete in the second read
     assert z["marker_n_band_packets"].tolist() == [1]
+
+
+class _FakePort:
+    def __init__(self, device, vid=None, pid=None):
+        self.device = device
+        self.vid = vid
+        self.pid = pid
+
+
+ARMBAND_IDS = dict(vid=_ARMBAND_USB_VID, pid=_ARMBAND_USB_PID)
+
+
+def test_find_port_picks_the_armband_by_its_usb_id():
+    ports = [
+        _FakePort("/dev/ttyACM0", vid=0x27C6, pid=0x5381),  # a fingerprint reader, also ttyACM
+        _FakePort("/dev/ttyACM1", vid=_ARMBAND_USB_VID, pid=0x7523),  # same chip vendor
+        _FakePort("/dev/ttyACM2", **ARMBAND_IDS),
+        _FakePort("/dev/ttyS0"),
+    ]
+    assert _pick_port(ports) == "/dev/ttyACM2"
+
+
+def test_find_port_opens_the_cu_device_on_macos():
+    mac = [
+        _FakePort("/dev/tty.usbmodem1101", **ARMBAND_IDS),
+        _FakePort("/dev/cu.usbmodem1101", **ARMBAND_IDS),
+    ]
+    assert _pick_port(mac) == "/dev/cu.usbmodem1101"
+
+
+def test_find_port_without_the_armband_says_so():
+    others = [_FakePort("/dev/ttyACM0", vid=0x27C6, pid=0x5381), _FakePort("/dev/ttyACM1")]
+    with pytest.raises(DeviceError, match="armband not found"):
+        _pick_port(others)
+    with pytest.raises(DeviceError, match="armband not found"):  # not the lone other device
+        _pick_port(others[:1])
+
+
+def test_find_port_with_two_armbands_asks_for_one():
+    two = [_FakePort("/dev/ttyACM0", **ARMBAND_IDS), _FakePort("/dev/ttyACM1", **ARMBAND_IDS)]
+    with pytest.raises(DeviceError, match="--port"):
+        _pick_port(two)
