@@ -498,16 +498,11 @@ def test_point_cloud_converter():
 
 def test_glove_panel_selectors():
     from deftemg_acquisition.acquisition.wuji.wuji_recorder import flatten_fields
-    from deftemg_acquisition.viz.glove import ZONES, field_columns, joint_angles_deg, zone_means
+    from deftemg_acquisition.viz.glove import field_columns
 
     labels, row = flatten_fields({"thumb": [0.2, -1.0, 0.4], "palm": [-1.0, -1.0],
                                   "index": [1.0]})  # fmt: skip
     assert field_columns(labels, "thumb").tolist() == [0, 1, 2]
-    means = zone_means(labels)(row[None, :])[0]
-    assert means[ZONES.index("thumb")] == pytest.approx(0.3)  # -1: no reading, left out
-    assert means[ZONES.index("palm")] == 0.0 and means[ZONES.index("index")] == 1.0
-    labels, row = flatten_fields({"angles": np.full(25, np.pi / 2), "confidence": [1.0] * 5})
-    assert joint_angles_deg(labels)(row[None, :]).tolist() == [[pytest.approx(90.0)] * 25]
 
 
 def test_a_calibration_window_hands_back_the_sdk_result_or_its_error():
@@ -719,6 +714,46 @@ def test_contact_grid_colours_and_cells():
     assert residual_colors(residual, None, 2.0, cmap)[0, 5].tolist() == pytest.approx(
         list(NO_READING))  # fmt: skip
     assert contact_cells(binary).tolist() == [[0, 0]]
+
+
+def test_zone_cells_are_coloured_by_pressure():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.viz.glove import NO_CELL_READING, ZONE_GRIDS, zone_colors
+
+    assert {z: r * c for z, (r, c) in ZONE_GRIDS.items()} == {
+        "pinky": 55, "ring": 54, "middle": 60, "index": 45, "thumb": 50, "palm": 308}  # fmt: skip
+    cmap = pg.colormap.get("plasma")
+    values = np.zeros(50, np.float32)
+    values[0], values[1], values[2] = -1.0, 0.6, 0.15
+    rgba = zone_colors(values, ZONE_GRIDS["thumb"], 0.3, cmap)
+    assert rgba.shape == (10, 5, 4)
+    assert tuple(rgba[0, 0]) == pytest.approx(NO_CELL_READING)
+    assert rgba[0, 1] == pytest.approx(np.asarray(cmap.map(1.0, "float")))  # clipped at max
+    assert rgba[0, 2] == pytest.approx(np.asarray(cmap.map(0.5, "float")))
+    assert zone_colors(values[:7], ZONE_GRIDS["thumb"], 0.3, cmap).shape == (1, 7, 4)  # odd size
+
+
+def test_the_zone_panel_shows_the_latest_frame():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.acquisition.wuji.wuji_recorder import flatten_fields
+    from deftemg_acquisition.viz.glove import ZONE_GRIDS, ZoneGrids
+    from deftemg_acquisition.viz.viewer import Ring
+
+    pg.mkQApp()
+    panel = ZoneGrids()
+    frame = {z: np.zeros(r * c, np.float32) for z, (r, c) in ZONE_GRIDS.items()}
+    frame["index"][3] = 0.9
+    frame["palm"][:4] = -1.0
+    labels, row = flatten_fields(frame)
+    panel.inlet.labels, panel.inlet.ring = labels, Ring(2, len(row))
+    panel.inlet.ring.extend(np.array([0.0]), row[None, :])
+    panel.draw(0.0, 10.0)
+    for z, (r, c) in ZONE_GRIDS.items():
+        assert panel.images[z].image.shape == (r, c, 4), z
+    assert "peak 0.900 (index)" in panel.label.text()
+    assert "568 taxels" in panel.label.text()  # 572 cells, 4 without a reading
 
 
 def test_the_contact_panel_shows_the_latest_frame():

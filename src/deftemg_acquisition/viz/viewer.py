@@ -11,9 +11,16 @@ out to sit right of the prompter (the band RMS on the left of the EMG, the contr
 rows); ``--geometry X Y W H``: where its window goes, frame included (``viz.screen``:
 ``prompter --viewer`` puts it on the right of the screen, the prompter on the left).
 
-``--glove`` adds the Wuji Glove panels to the side column: 3D tactile hand, joint angles
-and tactile zone means (``viz.glove``). ``acquire --wuji`` and ``prompter --wuji`` pass it
+``--glove`` adds the Wuji Glove panels to the side column: tactile zone grids and glove
+contact (``viz.glove``). ``acquire --wuji`` and ``prompter --wuji`` pass it
 to the viewer they open. Without it the viewer does not build those panels.
+
+``--controls`` adds Start trial / End trial buttons (keys S, E in its window); each press, and
+closing the window (``quit``), is written as a line to stdout, which ``acquire --viewer`` reads
+as it reads its own keys.
+With them, Save to… (between trials) asks for a folder and writes ``saveto <folder>``; the
+session folder shown beside it (``--save-dir`` at first) follows the session's ``save_dir``
+marker, sent once the session has moved.
 
 ``--source``: the session to show when several publish (on this computer and others on the
 network), by its ``source_id`` or its computer's host name; without it, one on this computer.
@@ -28,11 +35,13 @@ import argparse
 import socket
 import sys
 import time
+from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pylsl
 import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from deftemg_acquisition.acquisition.armband.live import (
     EMG_CHANNELS,
@@ -188,17 +197,73 @@ class ViewerPanel:
         """Every frame unless paused: ``now`` on the LSL clock, ``window_s`` s shown."""
 
 
+class TrialBar(QtWidgets.QWidget):
+    """Start trial / End trial buttons (also the keys S, E in the viewer's window). Each press
+    calls ``send`` with ``start`` or ``end``; ``in_trial`` enables Start outside a trial and End
+    during one. Save to… (between trials) asks for a folder and sends
+    ``saveto <folder>``; the session folder shown (``save_dir``) changes when the session
+    confirms the move (``set_save_dir``)."""
+
+    def __init__(self, send: Callable[[str], None], save_dir: str | None = None):
+        super().__init__()
+        self.send = send
+        self.status = QtWidgets.QLabel("no trial")
+        self.start_btn = QtWidgets.QPushButton("Start trial (S)")
+        self.end_btn = QtWidgets.QPushButton("End trial (E)")
+        self.save_btn = QtWidgets.QPushButton("Save to…")
+        self.save_btn.setToolTip("Move the session, with the trials saved so far, to a folder")
+        self.save_btn.clicked.connect(self.choose_folder)
+        self.save_label = QtWidgets.QLabel()
+        self.save_dir: str | None = None
+        self.set_save_dir(save_dir)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for btn, command, key in [(self.start_btn, "start", "S"), (self.end_btn, "end", "E")]:
+            btn.clicked.connect(lambda _=False, c=command: send(c))
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(key), self)
+            shortcut.activated.connect(btn.click)
+            layout.addWidget(btn)
+        layout.addWidget(self.status)
+        layout.addStretch(1)
+        layout.addWidget(self.save_label)
+        layout.addWidget(self.save_btn)
+        self.in_trial(False)
+
+    def in_trial(self, on: bool, text: str = "no trial") -> None:
+        self.start_btn.setEnabled(not on)
+        self.end_btn.setEnabled(on)
+        self.save_btn.setEnabled(not on)
+        self.status.setText(text)
+
+    def set_save_dir(self, path: str | None) -> None:
+        self.save_dir = path
+        self.save_label.setText(f"saving to {path}" if path else "")
+        self.save_label.setToolTip(path or "")
+
+    def choose_folder(self) -> None:
+        start = str(Path(self.save_dir).parent) if self.save_dir else ""
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Save the session in", start)
+        if folder:
+            self.send(f"saveto {folder}")
+
+
 class Viewer(QtWidgets.QMainWindow):
     def __init__(
         self, window_s: float, spectrum_s: float, arm: str = "right", compact: bool = False,
         beside: bool = False, panels: list[ViewerPanel] | tuple[ViewerPanel, ...] = (),
-        glove: bool = False,
+        glove: bool = False, trial_controls: bool = False, save_dir: str | None = None,
     ):  # fmt: skip
         """``compact``: the EMG traces and the band RMS only, with their controls (no spectrum,
         IMU or status line). ``beside`` (right of the prompter): the side panels left of the
         EMG traces, the controls on two rows. ``panels``: more side panels, under the band
-        RMS. ``glove``: the glove panels (``viz.glove``), each shown when its stream appears."""
+        RMS. ``glove``: the glove panels (``viz.glove``), each shown when its stream appears.
+        ``trial_controls``: Start trial / End trial buttons (:class:`TrialBar`), each press,
+        and closing the window (``quit``), written as a line to ``command_out`` (stdout) for
+        the program that opened the viewer (``acquire --viewer``); ``save_dir``: the session
+        folder it shows at first."""
         super().__init__()
+        self.command_out = sys.stdout
+        self.trial_bar = TrialBar(self.send_command, save_dir) if trial_controls else None
         self.setWindowTitle("EMG armband – live")
         self.spectrum_s = spectrum_s
         self.compact = compact
@@ -238,18 +303,27 @@ class Viewer(QtWidgets.QMainWindow):
         for w, _ in column:
             side.addWidget(w)
         side.setSizes([h for _, h in column])
+        # The panels' minimum heights can add up past the screen (the glove's do): the column
+        # scrolls then, rather than making the window too tall to maximise
+        side_scroll = QtWidgets.QScrollArea()
+        side_scroll.setWidget(side)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         if beside:  # next to the prompter: the band RMS on the left
-            split.addWidget(side)
+            split.addWidget(side_scroll)
             split.addWidget(self.traces)
             split.setSizes([400, 600])
         else:
             split.addWidget(self.traces)
-            split.addWidget(side)
+            split.addWidget(side_scroll)
             split.setSizes([700, 500])
 
         central = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(central)
+        if self.trial_bar is not None:
+            layout.addWidget(self.trial_bar)
         layout.addWidget(self.controls)
         layout.addWidget(split, 1)
         if not compact:
@@ -287,7 +361,10 @@ class Viewer(QtWidgets.QMainWindow):
             timer.start()
 
     def closeEvent(self, event) -> None:
-        """A closed viewer stops reading its streams (it may outlive its window, e.g. in tests)."""
+        """A closed viewer stops reading its streams (it may outlive its window, e.g. in tests).
+        With the trial buttons, closing the window ends the session (``quit``)."""
+        if self.trial_bar is not None and not self._closed:
+            self.send_command("quit")
         self._closed = True
         for timer in self._timers:
             timer.stop()
@@ -409,6 +486,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.status.setText("   |   ".join(parts))
 
     def add_marker(self, t: float, marker: str) -> None:
+        if marker.startswith("save_dir|"):  # the session moved (acquire's Save to…)
+            if self.trial_bar is not None:
+                self.trial_bar.set_save_dir(marker.partition("|")[2])
+            return
         kind, idx, *rest = marker.split("|") + [""]
         if kind not in ("trial_start", "trial_end"):
             return  # e.g. prompt markers from the task UI
@@ -418,6 +499,17 @@ class Viewer(QtWidgets.QMainWindow):
         text = f"trial {idx} {label}".strip() if start else f"end {idx}"
         self.traces.add_marker(t, text, color)
         self.trial_text = f"recording trial {idx} {label}".strip() if start else "no trial"
+        if self.trial_bar is not None:
+            self.trial_bar.in_trial(start, self.trial_text)
+
+    def send_command(self, command: str) -> None:
+        """Tell the program that opened the viewer: ``start``, ``end``, ``quit`` or
+        ``saveto <folder>``."""
+        try:
+            self.command_out.write(command + "\n")
+            self.command_out.flush()
+        except (OSError, ValueError):
+            pass  # that program has already quit
 
 
 def _refresh_rate(widget: QtWidgets.QWidget) -> float:
@@ -438,7 +530,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--compact", action="store_true", help="the EMG traces and band RMS only")
     ap.add_argument(
         "--glove", action="store_true",
-        help="Wuji Glove panels (3D tactile hand, joint angles, tactile zones); "
+        help="Wuji Glove panels (tactile zones, glove contact); "
              "acquire --wuji and prompter --wuji pass this",
     )  # fmt: skip
     ap.add_argument(
@@ -448,6 +540,17 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--geometry", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
         help="the window's place on the screen, frame included",
+    )  # fmt: skip
+    ap.add_argument(
+        "--controls", action="store_true",
+        help="Start trial / End trial buttons, each press written as a line (start, end) to "
+             "stdout, and quit when the window is closed; acquire --viewer passes this and "
+             "reads them",
+    )  # fmt: skip
+    ap.add_argument(
+        "--save-dir", metavar="FOLDER",
+        help="with --controls: the session folder, shown beside Save to… (which writes "
+             "'saveto <folder>'); acquire --viewer passes this",
     )  # fmt: skip
     ap.add_argument(
         "--source", metavar="SOURCE",
@@ -470,6 +573,8 @@ def run(args: argparse.Namespace, panels: list[ViewerPanel] | tuple = ()) -> Non
         beside=args.beside,
         panels=panels,
         glove=args.glove,
+        trial_controls=getattr(args, "controls", False),
+        save_dir=getattr(args, "save_dir", None),
     )
     viewer.show()
     if args.geometry:

@@ -132,6 +132,37 @@ def test_session_trial_flow(tmp_path, continuous):
     assert log[0]["npz_path"].endswith("trial_001_pinch-index.npz")
 
 
+def test_moving_the_session_takes_its_trials_and_later_ones_follow(tmp_path):
+    from deftemg_acquisition.data.trials import load_trial
+
+    sim, session, first = run_trial(tmp_path / "here", continuous=True)
+    try:
+        old = session.session_dir
+        (tmp_path / "taken" / "s1").mkdir(parents=True)
+        with pytest.raises(FileExistsError):  # a session of that name there already
+            session.move_to(tmp_path / "taken")
+        assert (old / "trials.jsonl").exists()
+
+        new = session.move_to(tmp_path / "there")
+        assert new == (tmp_path / "there" / "s1").resolve() == session.session_dir
+        assert not old.exists() and (new / "session.json").exists()
+        assert session.trials[0].npz_path == str(new / "trial_001_pinch-index.npz")
+        records = [json.loads(line) for line in (new / "trials.jsonl").read_text().splitlines()]
+        assert records[0]["npz_path"] == str(new / "trial_001_pinch-index.npz")
+        assert records[0]["raw_path"] == str(new / "trial_001_pinch-index.bin")
+        assert load_trial(new / "trial_001_pinch-index.npz").emg_uv.shape == (first.n_emg, 18)
+
+        session.start_trial()
+        with pytest.raises(DeviceError):  # not during a trial
+            session.move_to(tmp_path / "elsewhere")
+        time.sleep(0.1)
+        second = session.end_trial()
+        assert second.npz_path == str(new / "trial_002.npz")
+        assert len((new / "trials.jsonl").read_text().splitlines()) == 2
+    finally:
+        session.close()
+
+
 def test_live_stream_over_lsl(tmp_path):
     """The session streams its EMG and its trial markers over LSL. Its own streams, picked by
     their source_id (unique to this test): another acquisition running on the machine or the

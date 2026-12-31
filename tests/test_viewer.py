@@ -47,6 +47,36 @@ def test_viewer_layouts():
         w.close()
 
 
+def test_tall_side_panels_scroll_rather_than_make_the_window_taller():
+    """Side panels whose minimum heights add up past the screen don't set the window's
+    minimum height (a window taller than the screen can't be maximised): the side column
+    scrolls instead, each panel keeping its minimum height."""
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtWidgets
+
+    from deftemg_acquisition.viz.viewer import Viewer, ViewerPanel
+
+    pg.mkQApp()
+
+    class Tall(ViewerPanel):
+        def __init__(self):
+            self.widget = QtWidgets.QWidget()
+            self.widget.setMinimumHeight(300)
+
+    panels = [Tall() for _ in range(4)]
+    viewer = Viewer(5.0, 2.0, panels=panels, trial_controls=True)
+    try:
+        viewer.show()
+        assert viewer.minimumSizeHint().height() < 700
+        viewer.resize(1200, 600)
+        pg.QtWidgets.QApplication.processEvents()
+        assert all(p.widget.height() >= 300 for p in panels)
+        scroll = viewer.findChild(QtWidgets.QScrollArea)
+        assert scroll is not None and scroll.verticalScrollBar().maximum() > 0
+    finally:
+        viewer.close()
+
+
 def test_split_screen_and_snap():
     import pyqtgraph as pg
     from pyqtgraph.Qt import QtWidgets
@@ -423,3 +453,101 @@ def test_viewer_opens_fitted_to_the_screen_and_text_follows_its_height(monkeypat
     finally:
         viewer.close()
         QtWidgets.QApplication.setFont(font)
+
+
+def test_trial_controls_are_off_unless_asked():
+    from deftemg_acquisition.viz.viewer import parser
+
+    assert parser().parse_args([]).controls is False
+    assert parser().parse_args(["--controls"]).controls is True
+
+
+def test_trial_controls_send_commands_and_follow_the_trial_markers():
+    import io
+
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.viz.viewer import Viewer
+
+    pg.mkQApp()
+    plain = Viewer(5.0, 2.0, compact=True)
+    assert plain.trial_bar is None
+    plain.close()
+
+    viewer = Viewer(5.0, 2.0, compact=True, trial_controls=True)
+    viewer.command_out = io.StringIO()
+    bar = viewer.trial_bar
+    assert bar.start_btn.isEnabled() and not bar.end_btn.isEnabled()
+
+    bar.start_btn.click()
+    viewer.add_marker(1.0, "trial_start|3|press")
+    assert not bar.start_btn.isEnabled() and bar.end_btn.isEnabled()
+    bar.end_btn.click()
+    viewer.add_marker(2.0, "trial_end|3")
+    assert bar.start_btn.isEnabled() and not bar.end_btn.isEnabled()
+    viewer.add_marker(2.5, "prompt|x")  # other markers leave the buttons alone
+    assert bar.start_btn.isEnabled()
+    assert not hasattr(bar, "quit_btn")  # closing the window quits instead
+    viewer.close()
+    assert viewer.command_out.getvalue().split() == ["start", "end", "quit"]
+
+
+def test_save_to_asks_for_a_folder_and_shows_where_the_session_is(monkeypatch, tmp_path):
+    """Save to… sends ``saveto <folder>``; the shown location changes only when the session
+    confirms the move (its ``save_dir`` marker), and can't be changed during a trial."""
+    import io
+
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtWidgets
+
+    from deftemg_acquisition.viz.viewer import Viewer, parser
+
+    assert parser().parse_args(["--save-dir", "/d/s1"]).save_dir == "/d/s1"
+    pg.mkQApp()
+    viewer = Viewer(5.0, 2.0, compact=True, trial_controls=True, save_dir="/data/raw/s1")
+    viewer.command_out = io.StringIO()
+    bar = viewer.trial_bar
+    assert "/data/raw/s1" in bar.save_label.text()
+
+    asked = []
+
+    def choose(parent, caption, start):
+        asked.append(start)
+        return str(tmp_path)
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", choose)
+    bar.save_btn.click()
+    assert asked == ["/data/raw"]  # opens where the session is now
+    assert viewer.command_out.getvalue() == f"saveto {tmp_path}\n"
+    assert "/data/raw/s1" in bar.save_label.text()  # not moved until the session says so
+    viewer.add_marker(1.0, f"save_dir|{tmp_path / 's1'}")
+    assert str(tmp_path / "s1") in bar.save_label.text()
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a: "")
+    bar.save_btn.click()  # cancelled: nothing sent
+    assert viewer.command_out.getvalue().count("\n") == 1
+
+    viewer.add_marker(2.0, "trial_start|1|")
+    assert not bar.save_btn.isEnabled()
+    viewer.add_marker(3.0, "trial_end|1")
+    assert bar.save_btn.isEnabled()
+    viewer.close()
+
+
+def test_trial_controls_survive_the_reader_going_away():
+    import pyqtgraph as pg
+
+    from deftemg_acquisition.viz.viewer import Viewer
+
+    class Gone:
+        def write(self, text):
+            raise BrokenPipeError
+
+        def flush(self):
+            pass
+
+    pg.mkQApp()
+    viewer = Viewer(5.0, 2.0, compact=True, trial_controls=True)
+    viewer.command_out = Gone()
+    viewer.trial_bar.start_btn.click()  # acquire has quit: nothing to tell, no error
+    viewer.close()
