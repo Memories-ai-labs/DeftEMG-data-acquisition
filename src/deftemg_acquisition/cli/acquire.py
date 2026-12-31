@@ -4,7 +4,9 @@
     pixi run acquire --simulate --viewer        # no hardware needed
     pixi run acquire --remote <source_id or host> --viewer   # the armband on another computer
 
-Keys: s = start trial, e = end trial, q = quit.
+Keys: s = start trial, e = end trial, q = quit. With ``--viewer`` the viewer's Start trial /
+End trial buttons do the same, closing its window quits, and its Save to… button moves the
+session folder, with the trials saved so far, into another folder (between trials).
 
 By default the armband streams for the whole session (live over LSL for the viewer) and
 only the data between s and e is saved.
@@ -29,9 +31,38 @@ from deftemg_acquisition.acquisition import (
     subjects,
     wuji,
 )
+from deftemg_acquisition.acquisition.armband.device import DeviceError
 from deftemg_acquisition.acquisition.session import source_id_for
 
 START_KEY, END_KEY, QUIT_KEY = "s", "e", "q"
+# the viewer's trial buttons (viewer --controls), one line per press
+VIEWER_COMMANDS = {"start": START_KEY, "end": END_KEY, "quit": QUIT_KEY}
+SAVE_TO = "saveto "  # the viewer's Save to…: "saveto <folder>"
+
+log = logging.getLogger(__name__)
+
+
+def handle_input(session: AcquisitionSession, key: str, label: str | None) -> bool:
+    """Act on a key or a viewer command; True to quit. A session moved to another folder
+    (``saveto``) says where it is now with a ``save_dir|<session folder>`` marker."""
+    if key.startswith(SAVE_TO):
+        if session.in_trial:
+            log.warning("end the trial before moving the session")
+            return False
+        try:
+            new = session.move_to(Path(key[len(SAVE_TO) :]))
+        except (OSError, DeviceError) as e:
+            log.error("can't move the session there: %s", e)
+            return False
+        print(f"Saving to {new}")
+        session.push_marker(f"save_dir|{new}")
+        return False
+    key = VIEWER_COMMANDS.get(key, key)
+    if key == START_KEY and not session.in_trial:
+        session.start_trial(label=label)
+    elif key == END_KEY and session.in_trial:
+        session.end_trial()
+    return key == QUIT_KEY
 
 
 def main() -> None:
@@ -131,6 +162,7 @@ def main() -> None:
             sys.exit("--remote streams throughout: no --per-trial-acq")
 
     sources = wuji.sources_from_args(args)
+    session = AcquisitionSession(config, device=device, sources=sources)
 
     viewer = None
     if args.viewer:
@@ -138,25 +170,25 @@ def main() -> None:
         glove = ["--glove"] if args.wuji else []
         viewer = subprocess.Popen(
             [sys.executable, "-m", "deftemg_acquisition.viz.viewer", "--arm", args.arm,
-             *glove, *source]
+             "--controls", "--save-dir", str(session.session_dir.resolve()), *glove, *source],
+            stdout=subprocess.PIPE,
         )  # fmt: skip
     try:
-        with AcquisitionSession(config, device=device, sources=sources) as session:
+        with session:
             print(f"Saving to {session.session_dir}")
-            print(f"[{START_KEY}] start trial   [{END_KEY}] end trial   [{QUIT_KEY}] quit")
-            with cbreak_keys() as keys:
+            print(f"[{START_KEY}] start trial   [{END_KEY}] end trial   [{QUIT_KEY}] quit"
+                  + ("   (or the viewer's buttons)" if viewer is not None else ""))  # fmt: skip
+            commands = viewer.stdout.fileno() if viewer is not None else None
+            with cbreak_keys(commands_fd=commands) as keys:
                 for key in keys:
-                    if key == START_KEY and not session.in_trial:
-                        session.start_trial(label=args.label)
-                    elif key == END_KEY and session.in_trial:
-                        session.end_trial()
-                    elif key == QUIT_KEY:
+                    if key is not None and handle_input(session, key, args.label):
                         break
     except KeyboardInterrupt:
         sys.exit(130)  # Ctrl+C during calibration: the session has already shut down
     finally:
         if viewer is not None:
             viewer.terminate()
+            viewer.stdout.close()
 
 
 if __name__ == "__main__":

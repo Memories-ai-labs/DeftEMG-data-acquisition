@@ -5553,7 +5553,6 @@ packages:
   - pyqt5>=5.15
   - pylsl>=1.18.6,<2
   - wuji-sdk>=2026.10.26 ; extra == 'wuji'
-  - pyopengl>=3.1 ; extra == 'wuji'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/29/d9/06c9cbd72993df3d84c52bf6c2d0f4c3e34dea8bdc0097e04b5945f3e8cf/pylsl-1.18.7-py3-none-any.whl
   name: pylsl

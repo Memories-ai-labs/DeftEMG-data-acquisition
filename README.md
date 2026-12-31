@@ -46,7 +46,8 @@ pixi run test
    needs to be in the `dialout` group to open it. If ModemManager is installed, it may probe
    the port for a few seconds after you plug in; wait before starting a session.
 
-`--port` can be left out when only one USB serial device is connected.
+`--port` can be left out: the armband is found by its USB IDs (`1a86:55d3`), whatever other
+serial devices are connected. Pass it with two armbands connected.
 
 ### The armband on another computer
 
@@ -116,7 +117,16 @@ pixi run acquire --port /dev/cu.usbmodem1101 --subject S01 --viewer
 pixi run acquire --simulate --viewer                  # no hardware
 ```
 
-Keys in the terminal: `s` start trial, `e` end trial, `q` quit.
+Keys in the terminal: `s` start trial, `e` end trial, `q` quit. With `--viewer`, the viewer has
+**Start trial** and **End trial** buttons (keys `S`, `E` in its window) that do the same; Start
+is enabled outside a trial, End during one. Closing the viewer's window ends the session, as
+`q` does (a trial in progress is ended and saved first).
+
+The viewer also shows where the session is saved, with a **Save to…** button (between trials)
+that moves the session folder, with the trials saved so far, into a folder you choose; later
+trials are saved there too. A folder that already holds a session of the same name, or one
+that can't be written, is refused (the terminal says why) and the session stays where it was.
+The location shown changes only once the move is done.
 
 At start-up the program:
 1. stops the armband;
@@ -214,6 +224,11 @@ Trial start/end lines appear on the traces; channels start 300 µV apart (Spacin
 options (`prompter --viewer` uses the last two, section 3): `--compact` (the EMG traces and the
 band RMS, with their controls), `--beside` (the side panels on the left of the EMG, the
 controls on two rows), `--geometry X Y W H` (the window's place, frame included).
+`--controls` adds the trial buttons: each press is written as a line (`start`, `end`) to the
+viewer's stdout, and `quit` when its window is closed, for the program that opened it
+(`acquire --viewer` passes it). Save to…
+writes `saveto <folder>`; the session folder shown beside it starts at `--save-dir` and follows
+the session's `save_dir|<session folder>` marker, sent once it has moved.
 
 **Band RMS layout.** The wrist is drawn as seen from the elbow looking toward the hand:
 - **Sides:** dorsal (back of the wrist) up, palm side down. For the right arm the thumb side
@@ -695,6 +710,14 @@ sample was taken.
     Before importing `wuji-sdk`, the recorder sets `WUJI_TELEMETRY_DISABLE`,
     `WUJI_TELEMETRY_NO_UPLOAD` and `WUJI_DEVICE_TELEMETRY_DISABLE`, so the SDK does not
     collect or upload usage or device telemetry (including a fitted calibration).
+    Every session calibrates each glove twice: its hand model, then its taxels
+    (`tactile_calibration`): the wearer moves the hand through the SDK's motions touching
+    nothing (`--wuji-tactile-seconds`, default 30 per motion), and the SDK fits and installs
+    a no-contact baseline per taxel that follows the hand pose. The trials then also hold
+    `tactile_residual` (reading minus that baseline) and `tactile_binary` (contact), 24 x 31
+    grids, shown live in the viewer's "Glove contact" panel. A failed or skipped (Esc)
+    tactile calibration is noted in `session.json` (`tactile_calibration`) and the session
+    goes on with the glove's previous baseline.
 - `src/deftemg_acquisition/viz/`: live viewer, replay, the plot panels they share, and window
   placement.
 - `src/deftemg_acquisition/tasks/`: prompt sequences, prompter drawing, task window, effort

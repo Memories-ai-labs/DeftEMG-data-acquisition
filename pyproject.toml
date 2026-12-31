@@ -16,8 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Wuji Glove recording (--wuji); PyOpenGL for the viewer's 3D tactile hand
-wuji = ["wuji-sdk>=2026.10.26", "PyOpenGL>=3.1"]
+# Wuji Glove recording (--wuji)
+wuji = ["wuji-sdk>=2026.10.26"]
 
 [build-system]
 build-backend = "hatchling.build"
@@ -68,6 +68,10 @@ pyqt = ">=5.15.11,<6"
 [tool.pixi.target.linux-64.dependencies]
 liblsl = "*"
 pyopengl = ">=3.1.10,<4"  # the GPU-drawn EMG traces check the renderer (viz.gpu_traces)
+
+# Under Wayland PyOpenGL defaults to EGL, but Qt 5 draws through XWayland's GLX
+[tool.pixi.target.linux-64.activation.env]
+PYOPENGL_PLATFORM = "glx"
 
 [tool.pixi.feature.dev.dependencies]
 pytest = ">=9.1.1,<10"

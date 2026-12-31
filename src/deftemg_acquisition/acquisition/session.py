@@ -15,8 +15,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -304,6 +305,37 @@ class AcquisitionSession:
             self.live.push_marker(f"trial_start|{self.next_index}|{label or ''}")
         log.info("trial %d started (%s)", self.next_index, label or "unlabelled")
         return self.next_index
+
+    def move_to(self, data_dir: Path) -> Path:
+        """Move the session folder, with the trials saved so far, into ``data_dir``; later
+        trials are saved there. Not during a trial, nor onto an existing folder of the same
+        name. Returns the new session folder."""
+        if self.in_trial:
+            raise DeviceError("the session can't move during a trial")
+        new = Path(data_dir).expanduser().resolve() / self.session_dir.name
+        if new == self.session_dir.resolve():
+            return self.session_dir
+        if new.exists():
+            raise FileExistsError(f"{new} already exists")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        if self.session_dir.exists():
+            shutil.move(self.session_dir, new)
+        self.session_dir = new
+        self.config.data_dir = new.parent
+
+        def moved(path: str) -> str:
+            return str(new / Path(path).name)
+
+        self.trials = [replace(t, raw_path=moved(t.raw_path), npz_path=moved(t.npz_path))
+                       for t in self.trials]  # fmt: skip
+        log_file = new / "trials.jsonl"
+        if log_file.exists():
+            records = [json.loads(line) for line in log_file.read_text().splitlines() if line]
+            for rec in records:
+                rec["raw_path"], rec["npz_path"] = moved(rec["raw_path"]), moved(rec["npz_path"])
+            log_file.write_text("".join(json.dumps(rec) + "\n" for rec in records))
+        log.info("session moved to %s", new)
+        return new
 
     def push_marker(self, marker: str) -> None:
         """Send an event marker over LSL (no-op without live streaming)."""
