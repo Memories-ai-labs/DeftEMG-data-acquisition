@@ -3,6 +3,7 @@ import dataclasses
 import numpy as np
 import pytest
 
+from deftemg_acquisition.data.frames import frame_streams
 from deftemg_acquisition.data.labels import (
     IGNORE,
     LabelSpec,
@@ -471,3 +472,35 @@ def test_press_detector_recovers_synthetic_timing(tmp_path):
         off_err += list(off[ok] - (300 + 16))
     assert abs(np.median(on_err)) < 30 and abs(np.median(off_err)) < 60
     assert len(on_err) >= 30
+
+
+def timed_stream(prefix, n, rate=120.0, jitter_ms=2.0, seed=0, **fields):
+    """A stand-in device stream as a trial saves it: timing arrays plus its fields."""
+    rng = np.random.default_rng(seed)
+    dev_us = np.round(np.arange(n) * 1e6 / rate).astype(np.int64)
+    host = 7 * S + dev_us * 1000 + np.round(rng.uniform(0, jitter_ms, n) * 1e6).astype(np.int64)
+    out = {f"{prefix}_host_ns": host, f"{prefix}_dev_us": dev_us, f"{prefix}_seq": np.arange(n)}
+    out.update({f"{prefix}_{k}": v for k, v in fields.items()})
+    return out
+
+
+def test_frame_streams_put_every_timestamped_stream_on_the_host_clock():
+    arrays = {"emg_uv": np.zeros((10, 18)), "emg_host_time_ns": np.arange(10)}
+    arrays |= timed_stream("dev_tactile", 600, data=np.ones((600, 4)))
+    arrays |= timed_stream("dev_tactile_residual", 600, seed=1, data=np.zeros((600, 4)))
+    arrays |= timed_stream("dev_pose", 600, seed=2, angles=np.ones((600, 3)), conf=np.ones(600))
+    streams = frame_streams(arrays)
+    assert set(streams) == {"dev_tactile", "dev_tactile_residual", "dev_pose"}
+    assert set(streams["dev_tactile"].data) == {"data"}  # not the residual stream's arrays
+    assert set(streams["dev_pose"].data) == {"angles", "conf"}
+    s = streams["dev_tactile"]
+    assert s.t_ns.dtype == np.int64 and s.t_ns.shape == (600,)
+    assert s.seq.tolist() == list(range(600))
+    assert np.ptp(np.diff(s.t_ns)) < 2_000  # ms jitter gone; only the device's 1 us steps
+    assert s.clock.rate_hz == pytest.approx(120.0, rel=1e-4)
+
+
+def test_frame_streams_skip_incomplete_or_empty_streams():
+    arrays = timed_stream("dev_a", 50) | timed_stream("dev_b", 0)
+    arrays["dev_c_dev_us"] = np.arange(5)  # no arrival times
+    assert set(frame_streams(arrays)) == {"dev_a"}

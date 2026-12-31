@@ -7,6 +7,8 @@ in.
 - EMG packets are timestamped when their USB chunk arrives, so neighbouring samples share a
   timestamp. :func:`fit_sample_times` fits host time against sample index to give every sample
   a smooth time; the fit sits at the *average* arrival delay.
+- Frames of streams that carry their device's timestamp (e.g. the glove's) get the same
+  treatment from :func:`fit_frame_times`, fitted against that timestamp.
 - IMU packets also carry the armband's own clock, which is set from the host clock at trial
   start, so ``host receive time - device time`` estimates the USB delay (plus ~1 ms for the
   clock-setting command itself) and the drift between the two clocks.
@@ -93,6 +95,54 @@ def fit_sample_times(
         n_segments=int(seg[-1] + 1),
         n_stalls=len(stalls),
         stalled_s=float(stalls.sum()),
+    )
+
+
+FRAME_GAP = 1.5  # a device timestamp step over this many frame intervals starts a new segment
+
+
+def frame_segments(dev_us: np.ndarray) -> np.ndarray:
+    """Segment id per frame; a new segment starts after lost frames or a device clock restart."""
+    step = np.diff(dev_us.astype(np.int64))
+    forward = step[step > 0]
+    breaks = step <= 0
+    if forward.size:
+        breaks |= step > FRAME_GAP * np.median(forward)
+    return np.concatenate([[0], np.cumsum(breaks)])
+
+
+@dataclass
+class FrameClock:
+    rate_hz: float  # frame rate measured on the host clock
+    drift_ppm: float  # host clock relative to the device clock
+    arrival_jitter_ms_std: float  # spread of arrival times around the fit
+    arrival_jitter_ms_p99: float  # |residual| 99th percentile
+    n_segments: int  # continuous stretches of frames
+
+
+def fit_frame_times(host_ns: np.ndarray, dev_us: np.ndarray) -> tuple[np.ndarray, FrameClock]:
+    """Fit host arrival time vs the device's own frame timestamp, separately per segment.
+
+    For streams whose frames carry a device timestamp (e.g. the glove's ``<stream>_dev_us``).
+    Returns fitted times (int64 ns, one per frame) and fit statistics. As in
+    :func:`fit_sample_times`, the rate is shared, each segment gets its own offset, and the fit
+    sits at the average arrival delay.
+    """
+    if len(host_ns) < 2:
+        raise ValueError("need at least two frames to fit their clock")
+    seg = frame_segments(dev_us)
+    x = dev_us.astype(np.float64)
+    y = (host_ns - host_ns[0]).astype(np.float64)
+    slope, intercept, resid = segmented_fit(x, y, seg)  # host ns per device us
+    fitted = host_ns[0] + np.round(slope * x + intercept[seg]).astype(np.int64)
+    within = np.diff(seg) == 0
+    frame_us = float(np.diff(x)[within].mean()) if within.any() else np.nan
+    return fitted, FrameClock(
+        rate_hz=1e9 / (frame_us * slope),
+        drift_ppm=(slope / 1e3 - 1) * 1e6,
+        arrival_jitter_ms_std=float(resid.std() / 1e6),
+        arrival_jitter_ms_p99=float(np.percentile(np.abs(resid), 99) / 1e6),
+        n_segments=int(seg[-1] + 1),
     )
 
 

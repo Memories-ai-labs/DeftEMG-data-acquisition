@@ -5,7 +5,9 @@ from deftemg_acquisition.analysis.timing import (
     analyse_trial,
     detect_onsets,
     emg_envelope,
+    fit_frame_times,
     fit_sample_times,
+    frame_segments,
     usb_delay,
 )
 
@@ -31,6 +33,48 @@ def test_fit_sample_times_recovers_rate_and_smooths_chunks():
     # fitted times differ from the truth by a constant (mean delay), not by chunk steps
     err_ms = (fitted - true) / 1e6
     assert np.ptp(err_ms) < 0.5
+
+
+def device_frames(n, rate=120.0, drift_ppm=20.0, delay_ms=4.0, jitter_ms=2.0, seed=0):
+    """True frame times on the host clock, device timestamps (us) and jittered arrivals (ns)."""
+    rng = np.random.default_rng(seed)
+    dev_us = 5_000_000 + np.round(np.arange(n) * 1e6 / rate).astype(np.int64)
+    true = T0 + np.round((dev_us - dev_us[0]) * 1e3 * (1 + drift_ppm * 1e-6)).astype(np.int64)
+    host = true + np.round((delay_ms + rng.exponential(jitter_ms, n)) * 1e6).astype(np.int64)
+    return true, dev_us, host
+
+
+def test_fit_frame_times_removes_jitter_and_drift():
+    true, dev_us, host = device_frames(30_000)
+    fitted, clock = fit_frame_times(host, dev_us)
+    assert fitted.dtype == np.int64
+    assert clock.rate_hz == pytest.approx(120.0 / (1 + 20e-6), rel=2e-6)
+    assert clock.drift_ppm == pytest.approx(20.0, abs=1)
+    assert clock.arrival_jitter_ms_std == pytest.approx(2.0, rel=0.1)
+    assert clock.n_segments == 1
+    err_ms = (fitted - true) / 1e6
+    assert np.ptp(err_ms) < 0.1  # a constant (the mean delay) is all that remains
+
+
+def test_frame_segments_split_at_gaps_and_clock_resets():
+    dev_us = np.array([0, 8333, 16667, 25000, 525000, 533333, 1000, 9333])
+    assert frame_segments(dev_us).tolist() == [0, 0, 0, 0, 1, 1, 2, 2]
+
+
+def test_fit_frame_times_fits_each_segment_on_its_own_offset():
+    true, dev_us, host = device_frames(9000)
+    dev_us[3000:] += 500_000  # 0.5 s of frames never arrived
+    true[3000:] += 500_000_000
+    host[3000:] += 500_000_000
+    dev_us[6000:] -= dev_us[6000] - 1_000  # the device clock restarted
+    fitted, clock = fit_frame_times(host, dev_us)
+    assert clock.n_segments == 3
+    assert np.ptp((fitted - true) / 1e6) < 0.2
+
+
+def test_fit_frame_times_needs_two_frames():
+    with pytest.raises(ValueError):
+        fit_frame_times(np.array([T0]), np.array([0]))
 
 
 def test_usb_delay_and_drift():

@@ -572,6 +572,10 @@ cal = session_calibration(session, emg_filter=EmgFilter())
     permute / shift`).
 - **Press timing** (`data.press_times`): EMG onset and offset of each prompted press, detected
   against the trial's rest noise.
+- **Device-timestamped streams** (`data.frames`): `frame_streams(arrays)` finds every stream
+  saved with `<prefix>_host_ns` and `<prefix>_dev_us` (e.g. a glove's) and fits its frame times
+  against the device's timestamp (`analysis.timing.fit_frame_times`). The times are on the EMG's
+  host clock, without arrival jitter or device clock drift; the frames are not resampled.
 - **Synthetic sessions** (`data.synthetic`, `make-synthetic`) are written in the recorded
   format, with known press timing and strength, for testing analysis code.
 
